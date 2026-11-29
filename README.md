@@ -57,7 +57,7 @@ icons.
 
 You need RustRover 2026.3 or later and probe-rs 0.24 or later (`cargo binstall probe-rs-tools`, or Tools → probe-rs →
 Install or Update probe-rs from the IDE). On Linux, the probe also needs probe-rs's udev rules; the plugin offers the
-command when it runs into a permission error.
+command when it runs into a permission error. The tests and the Plugin Verifier also pass on RustRover 2026.3.1.1.
 
 1. Add `https://sunsided.github.io/probe-rs-rustrover/updatePlugins.xml` under Settings → Plugins → ⚙ → Manage Plugin
    Repositories, then install **probe-rs Debugging** from the Marketplace tab; new releases show up as updates. (Or
@@ -117,22 +117,31 @@ OpenOCD is a GDB server, so this path uses RustRover's own Remote Debug (GDB) co
 relay. It needs OpenOCD 0.12 or later. RustRover's bundled GDB on Linux x64 already knows ARM and RISC-V targets; the
 macOS and Windows bundles weren't checked.
 
-**Not yet run on a chip.** The pieces are tested against a fake OpenOCD and OpenOCD's dummy adapter only; see
-[docs/verification.md](docs/verification.md). The table below is what the code is built to do.
+**Not yet run on a chip.** It is tested against a scripted fake OpenOCD and, as far as that goes without a target,
+against OpenOCD 0.12.0 with its dummy adapter; see [docs/verification.md](docs/verification.md). The table below is
+what the code is built to do.
 
 1. Set the OpenOCD arguments for your adapter and chip in Settings → Build, Execution, Deployment → probe-rs → OpenOCD,
    e.g. `-f interface/cmsis-dap.cfg -f target/at91samdXX.cfg`.
 2. Select the Cargo run configuration of the firmware and run Tools → probe-rs → **Create OpenOCD Debug Configuration**.
-3. Debug the new "OpenOCD: …" configuration. Its before-launch step runs `cargo build`, starts OpenOCD, flashes the
-   ELF (`program … verify`, then `reset halt`) and waits until OpenOCD is ready; then GDB attaches on port 3333.
-   OpenOCD ends with the debug session; its output goes to the debug session's console.
+3. Debug the new "OpenOCD: …" configuration. Its before-launch step builds that Cargo configuration with RustRover's
+   own build (Build tool window, your toolchain and environment), starts OpenOCD on free ports, flashes the ELF
+   (`program … verify`, then `reset halt`) and waits until OpenOCD is ready; then GDB attaches. OpenOCD ends with the
+   debug session.
+4. Run → **Attach to Running Target** on that configuration debugs the firmware that is already running: it builds, for
+   the symbols, but doesn't flash or reset.
+
+The debug session gets an **OpenOCD** tab with OpenOCD's output and an **RTT** tab per channel. A channel named `defmt`
+(what `defmt-rtt` calls its channel) is decoded with [`defmt-print`](https://crates.io/crates/defmt-print), which the
+plugin offers to install when it's missing.
 
 | | probe-rs | OpenOCD |
 |---|---|---|
 | Started from | Debug on the Cargo configuration | Debug on the generated "OpenOCD: …" configuration |
-| Peripherals, Live Watch | yes | yes, through OpenOCD's TCL port (6666) |
-| RTT | all channels, defmt decoded | channel 0, plain text |
-| probe-rs tab, core dumps, flashing progress, error advice, attach without flashing | yes | no |
+| Attach without flashing | yes | yes |
+| Peripherals, Live Watch | yes | yes, through OpenOCD's TCL port |
+| RTT | all channels, defmt decoded by probe-rs | all channels, defmt decoded by `defmt-print` |
+| probe-rs tab, core dumps, flashing progress, error advice | yes | no |
 
 ## Limits
 
@@ -143,12 +152,14 @@ macOS and Windows bundles weren't checked.
   because the IDE's DAP client sends it, not the plugin.
 - **One core at a time:** probe-rs debugs one core per session; the core index is a per-configuration setting.
 - **Core dumps can be written, not loaded:** probe-rs's debug server has no request for it.
-- **OpenOCD ports are fixed** at 3333 (GDB) and 6666 (TCL), so one OpenOCD session at a time per machine. The build
-  before an OpenOCD launch only shows its output when it fails.
+- **An OpenOCD configuration is tied to its Cargo configuration by name.** Renames are followed; delete the Cargo
+  configuration and the OpenOCD one has to be created again.
 - **Wokwi goes through GDB,** since Wokwi exposes a GDB server, not a probe. On ESP32 (Xtensa) that needs Espressif's
   GDB in the Rust toolchain settings.
 - **Internal API:** the plugin builds on `DapDriverConfiguration`, which JetBrains marks as internal and may change
-  without notice. A small public DAP-debugger extension point would fix that;
+  without notice. The OpenOCD path also calls the Rust plugin's build step (`CargoBuildTaskProvider`,
+  `RsExecutableRunner`'s artifacts, `CargoBuildManager`): not marked internal, but not a documented API either. A
+  small public DAP-debugger extension point would fix that;
   [RUST-12476](https://youtrack.jetbrains.com/issue/RUST-12476) is the place to ask.
 
 ## Development

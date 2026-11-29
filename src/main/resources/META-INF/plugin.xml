@@ -41,8 +41,8 @@
 
     <actions>
         <action id="dev.markusmayer.proberover.AttachToRunningTarget" class="dev.markusmayer.proberover.actions.AttachToRunningTargetAction"
-                text="Attach to Running Target with probe-rs"
-                description="Debug the selected Cargo configuration without flashing or resetting the chip"
+                text="Attach to Running Target"
+                description="Debug the selected Cargo or OpenOCD configuration without flashing or resetting the chip"
                 icon="AllIcons.Debugger.AttachToProcess">
             <add-to-group group-id="RunMenu" anchor="after" relative-to-action="Debug"/>
         </action>

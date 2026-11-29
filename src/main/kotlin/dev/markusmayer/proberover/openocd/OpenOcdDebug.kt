@@ -7,7 +7,6 @@ import com.intellij.execution.RunManager
 import com.intellij.execution.RunManagerEx
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.configurations.RunConfiguration
-import com.intellij.execution.process.CapturingProcessHandler
 import com.intellij.execution.process.OSProcessHandler
 import com.intellij.execution.process.ProcessEvent
 import com.intellij.execution.process.ProcessListener
@@ -28,38 +27,38 @@ import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.text.StringUtil
-import com.intellij.util.execution.ParametersListUtil
 import dev.markusmayer.proberover.actions.ProbeRsNotifications
 import dev.markusmayer.proberover.elf.ElfSymbols
+import dev.markusmayer.proberover.runconfig.ProbeRsLaunchTracker
 import dev.markusmayer.proberover.session.ProbeRsSessions
 import dev.markusmayer.proberover.settings.ProbeRsConfigurable
 import dev.markusmayer.proberover.settings.ProbeRsProjectService
 import dev.markusmayer.proberover.wokwi.WokwiDebugConfiguration
 import org.jdom.Element
+import org.rust.cargo.runconfig.RsExecutableRunner
+import org.rust.cargo.runconfig.buildtool.CargoBuildManager
+import org.rust.cargo.runconfig.buildtool.CargoBuildTaskProvider
 import org.rust.cargo.runconfig.command.CargoCommandConfiguration
 import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
 
-/** The before-launch step of an OpenOCD debug configuration: what to build, and where. */
+/** The before-launch step of an OpenOCD debug configuration: which Cargo run configuration's firmware it debugs. */
 class StartOpenOcdTask : BeforeRunTask<StartOpenOcdTask>(StartOpenOcdTaskProvider.ID), PersistentStateComponent<StartOpenOcdTask.State> {
     class State {
-        /** `cargo` arguments that build the firmware, e.g. `build --release --bin app`. */
-        var cargoArgs: String = ""
-        var workingDirectory: String = ""
+        /** The name of the Cargo run configuration whose binary is built, flashed and debugged. */
+        var cargoConfiguration: String = ""
     }
 
     private var state = State()
     override fun getState() = state
     override fun loadState(s: State) { state = s }
 
-    var cargoArgs: String
-        get() = state.cargoArgs
-        set(value) { state.cargoArgs = value }
-    var workingDirectory: String
-        get() = state.workingDirectory
-        set(value) { state.workingDirectory = value }
+    var cargoConfiguration: String
+        get() = state.cargoConfiguration
+        set(value) { state.cargoConfiguration = value }
 }
 
 /**
@@ -74,10 +73,14 @@ class StartOpenOcdTaskProvider : BeforeRunTaskProvider<StartOpenOcdTask>() {
         if (runConfiguration.type.id == WokwiDebugConfiguration.REMOTE_DEBUG_TYPE_ID) StartOpenOcdTask() else null
 
     override fun executeTask(context: DataContext, configuration: RunConfiguration, environment: ExecutionEnvironment, task: StartOpenOcdTask): Boolean =
-        configuration.project.service<OpenOcdLauncher>().start(configuration, task)
+        configuration.project.service<OpenOcdLauncher>().start(context, configuration, environment, task)
 
     companion object {
         val ID: Key<StartOpenOcdTask> = Key.create("dev.markusmayer.proberover.StartOpenOcd")
+
+        /** The enabled OpenOCD step of [configuration], which makes it an OpenOCD debug configuration. */
+        fun taskOf(configuration: RunConfiguration): StartOpenOcdTask? =
+            RunManagerEx.getInstanceEx(configuration.project).getBeforeRunTasks(configuration, ID).firstOrNull { it.isEnabled }
     }
 }
 
@@ -87,7 +90,10 @@ class OpenOcdLauncher(private val project: Project) {
     @Volatile private var session: OpenOcdSession? = null
 
     /** Runs on a background thread, before GDB starts. False cancels the launch; the reason is shown as a notification. */
-    fun start(configuration: RunConfiguration, task: StartOpenOcdTask): Boolean {
+    fun start(context: DataContext, configuration: RunConfiguration, environment: ExecutionEnvironment, task: StartOpenOcdTask): Boolean {
+        // First of all: the request expires after a minute, and a build can take longer. An attach that turned into
+        // a launch would flash and reset the firmware the user wanted to look at.
+        val attach = project.service<ProbeRsLaunchTracker>().consumeAttach(configuration.name)
         session?.let {
             it.end()
             it.waitForExit()
@@ -97,9 +103,10 @@ class OpenOcdLauncher(private val project: Project) {
             val userArgs = service.getState().openOcdArgs?.takeIf { it.isNotBlank() }
                 ?: throw ExecutionException("Set the OpenOCD arguments (adapter and target) in Settings | Build, Execution, Deployment | probe-rs.")
             val openOcd = service.openOcdExecutable() ?: throw ExecutionException("OpenOCD wasn't found on PATH. Install it, or set its path in the settings.")
-            val elf = build(service, task)
-            setSymbolFile(configuration, elf)
-            session = launch(configuration.name, openOcd, userArgs, elf).also { started ->
+            val elf = build(context, environment, task)
+            val gdbPort = freePort()
+            pointAt(configuration, elf, gdbPort)
+            session = launch(configuration.name, openOcd, userArgs, elf, gdbPort, freePort(), flash = !attach).also { started ->
                 ApplicationManager.getApplication().invokeLater({ if (!project.isDisposed) ProbeRsSessions.get(project).started(started) }, ModalityState.any())
             }
             true
@@ -112,28 +119,53 @@ class OpenOcdLauncher(private val project: Project) {
         }
     }
 
-    // shortcut: the build's output is only shown when it fails; run it in the Build tool window if that's missed.
-    private fun build(service: ProbeRsProjectService, task: StartOpenOcdTask): String {
-        val cargo = service.findExecutable(null, "cargo") ?: throw ExecutionException("cargo wasn't found on PATH.")
-        val command = GeneralCommandLine(listOf(cargo) + ParametersListUtil.parse(task.cargoArgs) + "--message-format=json-render-diagnostics")
-            .withWorkDirectory(task.workingDirectory.ifBlank { project.basePath })
-        val output = CapturingProcessHandler(command).runProcess(BUILD_TIMEOUT_MS)
-        if (output.exitCode != 0 || output.isTimeout) throw ExecutionException("cargo ${task.cargoArgs} failed:" + tail(output.stderrLines))
-        return OpenOcd.builtExecutable(output.stdout) ?: throw ExecutionException("cargo ${task.cargoArgs} built no executable.")
+    /**
+     * Builds the Cargo run configuration the task names with the Rust plugin's own Build step, the one a Cargo
+     * configuration runs before launch: Build tool window, the configured toolchain and environment. Returns the ELF.
+     */
+    private fun build(context: DataContext, environment: ExecutionEnvironment, task: StartOpenOcdTask): String {
+        val name = task.cargoConfiguration
+        val cargo = RunManager.getInstance(project).allConfigurationsList.filterIsInstance<CargoCommandConfiguration>().firstOrNull { it.name == name }
+            ?: throw ExecutionException("The Cargo configuration \"$name\" no longer exists. Run Create OpenOCD Debug Configuration again.")
+        val provider = CargoBuildTaskProvider()
+        val step = provider.createTask(cargo) ?: throw ExecutionException("\"$name\" can't be built.")
+        // The step publishes what it built into the environment, where the Rust plugin's runners look for it too.
+        with(RsExecutableRunner) { environment.prepareArtifacts() }
+        if (!provider.executeTask(context, cargo, environment, step)) throw ExecutionException("Building \"$name\" failed or was cancelled. See the Build tool window.")
+        return singleExecutable(name, with(RsExecutableRunner) { environment.artifacts }.orEmpty().mapNotNull { it.executable })
     }
 
-    /** RustRover's Remote Debug configuration is internal API, so its symbol file is set through its XML form. */
-    private fun setSymbolFile(configuration: RunConfiguration, elf: String) {
+    /** The one executable a build produced. Anything else would mean flashing a guess. */
+    internal fun singleExecutable(name: String, executables: List<String>): String {
+        val distinct = executables.distinct()
+        return when (distinct.size) {
+            1 -> distinct.single()
+            0 -> throw ExecutionException("\"$name\" built no executable. OpenOCD debugging needs a <code>cargo run</code> configuration of a binary or example.")
+            else -> throw ExecutionException(
+                "\"$name\" built ${distinct.size} executables (${distinct.joinToString { File(it).name }}). " +
+                    "Pick one in the Cargo configuration with <code>--bin</code> or <code>--example</code>.",
+            )
+        }
+    }
+
+    /** RustRover's Remote Debug configuration is internal API, so the ELF and this launch's GDB port are set through its XML form. */
+    internal fun pointAt(configuration: RunConfiguration, elf: String, gdbPort: Int) {
         val element = Element("configuration").also(configuration::writeExternal)
         element.setAttribute("symbolFile", elf)
+        element.setAttribute("remoteCommand", "localhost:$gdbPort")
         configuration.readExternal(element)
     }
 
-    private fun launch(name: String, openOcd: String, userArgs: String, elf: String): OpenOcdSession {
+    private fun freePort(): Int = ServerSocket(0).use { it.localPort }
+
+    /** Starts OpenOCD and waits until it has flashed (with [flash]) and serves GDB. Throws [ExecutionException] with OpenOCD's last output otherwise. */
+    internal fun launch(name: String, openOcd: String, userArgs: String, elf: String, gdbPort: Int, tclPort: Int, flash: Boolean): OpenOcdSession {
         val lines = ArrayList<String>()
         var started: OpenOcdSession? = null
         val token = java.util.UUID.randomUUID().toString()
-        val process = OSProcessHandler(GeneralCommandLine(listOf(openOcd) + OpenOcd.arguments(userArgs, elf, token)).withWorkDirectory(project.basePath))
+        val arguments = OpenOcd.arguments(userArgs, elf, token, gdbPort, tclPort, flash)
+        // Relative -f paths in the user's arguments are meant relative to the project.
+        val process = OSProcessHandler(GeneralCommandLine(listOf(openOcd) + arguments).withWorkDirectory(project.basePath?.let(::File)?.takeIf(File::isDirectory)))
         process.addProcessListener(object : ProcessListener {
             override fun onTextAvailable(event: ProcessEvent, outputType: Key<*>) {
                 // Until the session exists the output is kept for it, and for the notification if the start fails.
@@ -150,14 +182,15 @@ class OpenOcdLauncher(private val project: Project) {
         }
         try {
             // The TCL port answers once the startup commands are through: the chip is flashed and halted.
-            val tcl = OpenOcdTcl(connect(process) ?: failed())
+            val tcl = OpenOcdTcl(connect(process, tclPort) ?: failed())
             val answered = tcl.command("set ${OpenOcd.TOKEN_VARIABLE}", START_TIMEOUT_MS) { !process.isProcessTerminated }
             if (answered.trim() != token) {
                 tcl.close()
-                failed("Another OpenOCD is using port ${OpenOcd.TCL_PORT}. Stop it and try again.")
+                failed("Another program answered on OpenOCD's port $tclPort. Try again.")
             }
             val rttBlock = runCatching { ElfSymbols.read(File(elf)) }.getOrNull()?.firstOrNull { it.name == "_SEGGER_RTT" }
-            return OpenOcdSession(project, name, elf, rttBlock, process, tcl).also { session ->
+            val defmtPrint = project.service<ProbeRsProjectService>().findExecutable(null, "defmt-print")
+            return OpenOcdSession(project, name, elf, rttBlock, defmtPrint, process, tcl).also { session ->
                 synchronized(lines) {
                     lines.forEach(session::output)
                     started = session
@@ -168,12 +201,12 @@ class OpenOcdLauncher(private val project: Project) {
         }
     }
 
-    private fun connect(process: OSProcessHandler): Socket? {
+    private fun connect(process: OSProcessHandler, tclPort: Int): Socket? {
         val deadline = System.nanoTime() + START_TIMEOUT_MS * 1_000_000
         while (!process.isProcessTerminated && System.nanoTime() < deadline) {
             val socket = Socket()
             try {
-                socket.connect(InetSocketAddress("127.0.0.1", OpenOcd.TCL_PORT), 500)
+                socket.connect(InetSocketAddress("127.0.0.1", tclPort), 500)
                 return socket
             } catch (_: IOException) {
                 socket.close()
@@ -197,7 +230,6 @@ class OpenOcdLauncher(private val project: Project) {
     }
 
     private companion object {
-        const val BUILD_TIMEOUT_MS = 15 * 60_000
         const val START_TIMEOUT_MS = 5 * 60_000L
     }
 }
@@ -210,22 +242,27 @@ class CreateOpenOcdDebugConfigurationAction : AnAction(), DumbAware {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val cargo = RunManager.getInstance(project).selectedConfiguration?.configuration as? CargoCommandConfiguration ?: return
-        val task = StartOpenOcdTask().apply {
-            isEnabled = true
-            cargoArgs = ParametersListUtil.join(OpenOcd.cargoBuildArgs(cargo.parametersHolder?.commandParameters?.getParameters().orEmpty()))
-            workingDirectory = cargo.workingDirectory.orEmpty()
-        }
-        val created = WokwiDebugConfiguration.createOrUpdate(project, "OpenOCD: ${cargo.name}", OpenOcd.GDB_PORT, "")
         val group = ProbeRsNotifications.group()
+        if (CargoBuildManager.getBuildConfiguration(cargo) == null) {
+            group.createNotification("\"${cargo.name}\" isn't a cargo run configuration", "OpenOCD debugging needs a <code>cargo run</code> configuration of a binary or example.", NotificationType.WARNING).notify(project)
+            return
+        }
+        // The port is a placeholder: every launch picks a free one.
+        val created = WokwiDebugConfiguration.createOrUpdate(project, "OpenOCD: ${cargo.name}", 0, "")
         if (created == null) {
             group.createNotification("RustRover's Remote Debug isn't available", "This IDE has no Remote Debug configuration for Rust.", NotificationType.WARNING).notify(project)
             return
+        }
+        val task = StartOpenOcdTask().apply {
+            isEnabled = true
+            cargoConfiguration = cargo.name
         }
         RunManagerEx.getInstanceEx(project).setBeforeRunTasks(created.configuration, listOf(task))
         val needsArgs = project.service<ProbeRsProjectService>().getState().openOcdArgs.isNullOrBlank()
         group.createNotification(
             "OpenOCD debug configuration ready",
-            "Debug \"${created.name}\": it runs <code>cargo ${task.cargoArgs}</code>, flashes through OpenOCD and attaches GDB." +
+            "Debug \"${created.name}\": it builds \"${cargo.name}\", flashes through OpenOCD and attaches GDB. " +
+                "Run | Attach to Running Target debugs without flashing." +
                 if (needsArgs) "<br>First set the OpenOCD arguments for your adapter and chip in the settings." else "",
             if (needsArgs) NotificationType.WARNING else NotificationType.INFORMATION,
         ).addAction(NotificationAction.createSimple("Open settings") { ShowSettingsUtil.getInstance().showSettingsDialog(project, ProbeRsConfigurable::class.java) })

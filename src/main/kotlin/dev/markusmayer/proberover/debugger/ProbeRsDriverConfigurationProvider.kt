@@ -26,7 +26,7 @@ class ProbeRsDriverConfigurationProvider : RsDebuggerDriverConfigurationProvider
         val settings = project.service<ProbeRsProjectService>()
         val tracker = project.service<ProbeRsLaunchTracker>()
         val configurationName = tracker.consume()
-        val attach = tracker.consumeAttach()
+        val attach = tracker.consumeAttach(configurationName)
         val runSettings = configurationName?.let(project::embeddedRunSettings)
         val target = settings.resolveTarget(runSettings) ?: return null
         val probeRs = settings.probeRsExecutable() ?: run {

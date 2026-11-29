@@ -32,7 +32,7 @@ import javax.swing.JPanel
 class RttPanel(
     private val project: Project,
     val channel: Int,
-    /** Sends a line to the target's down channel; null when there is no session to send it to. */
+    /** Sends a line to the target's down channel; null for a channel that takes no input, which gets no input line. */
     private val write: ((String) -> CompletableFuture<Unit>)?,
 ) : Disposable {
 
@@ -44,6 +44,7 @@ class RttPanel(
     @Volatile var minimumLevel: DefmtLevel = DefmtLevel.TRACE
 
     val input = JBTextField().apply {
+        isVisible = write != null
         emptyText.text = "Send a line to the target on RTT channel $channel (Enter)"
         addActionListener {
             val text = this.text
@@ -82,11 +83,7 @@ class RttPanel(
     @Volatile private var lastLevel: DefmtLevel? = null
 
     private fun send(text: String) {
-        val write = write
-        if (write == null) {
-            console.print("Not connected to a debug session.\n", ConsoleViewContentType.ERROR_OUTPUT)
-            return
-        }
+        val write = write ?: return
         console.print("> $text\n", ConsoleViewContentType.USER_INPUT)
         write(text).whenComplete { _, error ->
             if (error != null) {
