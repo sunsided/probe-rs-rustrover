@@ -2,10 +2,12 @@ package dev.markusmayer.proberover.runconfig
 
 import com.intellij.execution.ExecutionListener
 import com.intellij.execution.executors.DefaultDebugExecutor
+import com.intellij.execution.process.ProcessHandler
 import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import dev.markusmayer.proberover.openocd.OpenOcdLauncher
 import dev.markusmayer.proberover.settings.ProbeRsProjectService
 import org.rust.cargo.runconfig.command.CargoCommandConfiguration
 
@@ -50,6 +52,17 @@ class ProbeRsExecutionListener(private val project: Project) : ExecutionListener
         val configuration = env.runProfile as? CargoCommandConfiguration ?: return
         project.service<ProbeRsLaunchTracker>().record(configuration.name)
     }
+
+    // An OpenOCD session lives as long as the debug process of its Remote Debug configuration.
+
+    override fun processStarted(executorId: String, env: ExecutionEnvironment, handler: ProcessHandler) =
+        project.service<OpenOcdLauncher>().debugStarted(env.runProfile.name)
+
+    override fun processNotStarted(executorId: String, env: ExecutionEnvironment) =
+        project.service<OpenOcdLauncher>().debugEnded(env.runProfile.name)
+
+    override fun processTerminated(executorId: String, env: ExecutionEnvironment, handler: ProcessHandler, exitCode: Int) =
+        project.service<OpenOcdLauncher>().debugEnded(env.runProfile.name)
 }
 
 /** The per-configuration overrides for the Cargo configuration named [name], if any were set in Settings. */

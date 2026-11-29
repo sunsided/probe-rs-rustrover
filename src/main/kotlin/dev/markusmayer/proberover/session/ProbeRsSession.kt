@@ -6,8 +6,16 @@ import com.intellij.openapi.project.Project
 import com.intellij.util.messages.Topic
 import com.intellij.xdebugger.XDebugSession
 import dev.markusmayer.proberover.model.ProbeRsTarget
+import dev.markusmayer.proberover.peripherals.MemoryAccess
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
+
+/** A debug session whose target memory the tool windows can read: probe-rs, or OpenOCD behind GDB. */
+interface TargetSession : MemoryAccess {
+    /** The firmware ELF being debugged, once known. */
+    val programBinary: String?
+    val isConnected: Boolean
+}
 
 /** One running probe-rs debug session, as seen from the IDE. */
 class ProbeRsSession(
@@ -15,7 +23,7 @@ class ProbeRsSession(
     val target: ProbeRsTarget,
     /** The Cargo run configuration being debugged, if known. */
     val configurationName: String?,
-) {
+) : TargetSession {
     @Volatile var channel: LaunchChannel? = null
         internal set
 
@@ -23,10 +31,13 @@ class ProbeRsSession(
         internal set
 
     /** The firmware ELF being debugged, once probe-rs has been asked to launch it. */
-    @Volatile var programBinary: String? = null
+    @Volatile override var programBinary: String? = null
         internal set
 
-    val isConnected: Boolean get() = channel?.isConnected == true
+    override val isConnected: Boolean get() = channel?.isConnected == true
+
+    override fun read(address: Long, count: Int) = readMemory(address, count)
+    override fun write(address: Long, data: ByteArray) = writeMemory(address, data)
 
     /** Reads target memory through probe-rs. Works while halted and, for most cores, while running. */
     fun readMemory(address: Long, count: Int): CompletableFuture<ByteArray> =
@@ -59,13 +70,13 @@ class ProbeRsSession(
         channel?.request(op, fill) ?: CompletableFuture.failedFuture(ProbeRsCommandException("The probe-rs session isn't connected yet"))
 }
 
-/** Notifications about probe-rs sessions in a project. Delivered on the EDT. */
+/** Notifications about debug sessions on a target in a project. Delivered on the EDT. */
 interface ProbeRsSessionListener {
-    fun sessionStarted(session: ProbeRsSession) {}
-    fun sessionEnded(session: ProbeRsSession) {}
+    fun sessionStarted(session: TargetSession) {}
+    fun sessionEnded(session: TargetSession) {}
     /** The target stopped at a breakpoint, after a step, or because the user paused it. */
-    fun targetHalted(session: ProbeRsSession) {}
-    fun targetResumed(session: ProbeRsSession) {}
+    fun targetHalted(session: TargetSession) {}
+    fun targetResumed(session: TargetSession) {}
 
     companion object {
         @Topic.ProjectLevel
@@ -73,20 +84,23 @@ interface ProbeRsSessionListener {
     }
 }
 
-/** The project's probe-rs sessions. Usually zero or one. */
+/** The project's sessions on a target. Usually zero or one. */
 @Service(Service.Level.PROJECT)
 class ProbeRsSessions(private val project: Project) {
-    private val sessions = mutableListOf<ProbeRsSession>()
+    private val sessions = mutableListOf<TargetSession>()
 
-    /** The most recently started session that is still connected. */
-    val active: ProbeRsSession? get() = synchronized(sessions) { sessions.lastOrNull { it.isConnected } }
+    /** The most recently started session that is still connected, whatever its backend. */
+    val current: TargetSession? get() = synchronized(sessions) { sessions.lastOrNull { it.isConnected } }
 
-    internal fun started(session: ProbeRsSession) {
+    /** The most recently started probe-rs session that is still connected. */
+    val active: ProbeRsSession? get() = synchronized(sessions) { sessions.filterIsInstance<ProbeRsSession>().lastOrNull { it.isConnected } }
+
+    internal fun started(session: TargetSession) {
         synchronized(sessions) { sessions += session }
         publisher().sessionStarted(session)
     }
 
-    internal fun ended(session: ProbeRsSession) {
+    internal fun ended(session: TargetSession) {
         synchronized(sessions) { sessions -= session }
         publisher().sessionEnded(session)
     }

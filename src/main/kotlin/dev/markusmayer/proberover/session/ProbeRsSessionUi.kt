@@ -15,7 +15,6 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.xdebugger.XDebugSession
-import com.intellij.xdebugger.XDebuggerManager
 import com.intellij.xdebugger.XDebugSessionListener
 import dev.markusmayer.proberover.actions.ProbeRsNotifications
 import dev.markusmayer.proberover.advice.ProbeRsErrorAdvisor
@@ -134,23 +133,12 @@ class ProbeRsSessionUi(private val session: ProbeRsSession) : SideEventListener 
     private fun console(channel: Int, name: String?): RttPanel? {
         consoles[channel]?.let { return it }
         val xSession = findSession() ?: return null
-        val ui = xSession.ui ?: return null
-        val panel = RttPanel(project, session, channel)
-
-        val content = ui.createContent(
-            "dev.markusmayer.proberover.rtt.$channel",
-            panel.component,
-            if (name.isNullOrBlank()) "RTT $channel" else "RTT: $name",
-            AllIcons.Debugger.Console,
-            panel.console.preferredFocusableComponent,
-        )
-        content.isCloseable = false
-        Disposer.register(content, panel) // the tab goes away with the debug session, and takes the console with it
-        ui.addContent(content)
-        if (!selectedFirstTab) {
-            selectedFirstTab = true
-            ui.selectAndFocus(content, false, false)
+        val panel = RttPanel(project, channel) { session.rttWrite(channel, it) }
+        if (!xSession.addRttTab(panel, name, select = !selectedFirstTab)) {
+            Disposer.dispose(panel)
+            return null
         }
+        selectedFirstTab = true
         consoles[channel] = panel
         return panel
     }
@@ -161,12 +149,7 @@ class ProbeRsSessionUi(private val session: ProbeRsSession) : SideEventListener 
      */
     private fun findSession(): XDebugSession? {
         xSession?.takeIf { !it.isStopped }?.let { return it }
-        val manager = XDebuggerManager.getInstance(project)
-        val running = manager.debugSessions.filter { !it.isStopped }
-        val found = running.lastOrNull { it.sessionName == session.configurationName }
-            ?: manager.currentSession?.takeIf { !it.isStopped }
-            ?: running.lastOrNull()
-            ?: return null
+        val found = findDebugSession(project, session.configurationName) ?: return null
         xSession = found
         session.debugSession = found
         found.addSessionListener(object : XDebugSessionListener {

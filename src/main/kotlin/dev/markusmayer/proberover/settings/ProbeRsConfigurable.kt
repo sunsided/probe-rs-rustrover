@@ -101,6 +101,21 @@ class ProbeRsConfigurable(private val project: Project) : BoundConfigurable("pro
                     cell(tokenField).columns(28).comment("Stored in the IDE's password safe, not in the project.")
                 }
             }.expanded = !settings.remoteHost.isNullOrBlank()
+            collapsibleGroup("OpenOCD") {
+                row("Arguments:") {
+                    textField().align(AlignX.FILL)
+                        .bindText({ settings.openOcdArgs.orEmpty() }, { settings.openOcdArgs = it.trim().ifEmpty { null } })
+                        .comment("Adapter and target, e.g. <code>-f interface/cmsis-dap.cfg -f target/at91samdXX.cfg</code>. " +
+                            "Used by Tools → probe-rs → Create OpenOCD Debug Configuration.")
+                }
+                row("OpenOCD executable:") {
+                    textFieldWithBrowseButton(FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor(), project)
+                        .align(AlignX.FILL)
+                        .bindText({ settings.openOcdPath.orEmpty() }, { settings.openOcdPath = it.trim().ifEmpty { null } })
+                        .comment("Leave empty to search <code>PATH</code>. " +
+                            (service.openOcdExecutable()?.let { "Currently using <code>$it</code>." } ?: "OpenOCD wasn't found there."))
+                }
+            }.expanded = !settings.openOcdArgs.isNullOrBlank()
             group("Per run configuration") {
                 row {
                     cell(perConfigurationTable.component)

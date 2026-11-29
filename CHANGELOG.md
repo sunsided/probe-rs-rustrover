@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- OpenOCD as a second backend: a generated Remote Debug (GDB) configuration that builds, flashes through OpenOCD and
+  attaches GDB, with Peripherals and Live Watch over OpenOCD's TCL port and RTT channel 0 as plain text
+
 ## 0.1.0
 
 - Debug embedded Rust firmware with probe-rs from the normal Debug button, detected from the `probe-rs run --chip …` runner

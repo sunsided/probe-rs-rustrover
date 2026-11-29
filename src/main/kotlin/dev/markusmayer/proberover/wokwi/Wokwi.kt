@@ -51,13 +51,16 @@ object WokwiDebugConfiguration {
 
     /** Creates or updates the "Wokwi" Remote Debug configuration. Null if RustRover's Remote Debug isn't available. */
     fun createOrUpdate(project: Project, config: WokwiConfig): RunnerAndConfigurationSettings? {
+        val elf = config.elf?.let { File(it).let { f -> if (f.isAbsolute) f else File(project.basePath ?: "", it) }.path }.orEmpty()
+        return createOrUpdate(project, "Wokwi", config.gdbServerPort ?: DEFAULT_GDB_PORT, elf)
+    }
+
+    /** Creates or updates the Remote Debug (GDB) configuration [name] for a GDB server on localhost:[port]. */
+    fun createOrUpdate(project: Project, name: String, port: Int, elf: String): RunnerAndConfigurationSettings? {
         val type = remoteDebugType() ?: return null
         val runManager = RunManager.getInstance(project)
-        val name = "Wokwi"
         val settings = runManager.findConfigurationByTypeAndName(type, name)
             ?: runManager.createConfiguration(name, type.configurationFactories.first()).also(runManager::addConfiguration)
-        val port = config.gdbServerPort ?: DEFAULT_GDB_PORT
-        val elf = config.elf?.let { File(it).let { f -> if (f.isAbsolute) f else File(project.basePath ?: "", it) }.path }.orEmpty()
         val element = Element("configuration").apply {
             setAttribute("debuggerKind", "GDB")
             setAttribute("remoteCommand", "localhost:$port")
