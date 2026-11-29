@@ -36,18 +36,23 @@ on some stops of this Cortex-M0).
 | Settings, per-run-configuration overrides that follow renames | Headless: apply/reset, renames, fake `probe-rs` executable |
 | Copy probe-rs Diagnostics (never includes the remote token) | Headless test, token check |
 | Wokwi: Remote Debug (GDB) configuration from `wokwi.toml` | Headless: configuration created and serialized |
-| OpenOCD: arguments, memory over the TCL port, the generated configuration and its before-launch step | Unit tests against a fake TCL server; headless: configuration and step created. The TCL framing and the `read_memory`/`write_memory` commands were checked against OpenOCD 0.12.0 with its dummy adapter |
+| OpenOCD: starting it, the session token, a failed or foreign start, memory over the TCL port, launch versus attach, RTT channels with input, the defmt channel through a decoder | Unit and headless tests that run the real launcher, TCL client and RTT code against a scripted fake `openocd` and a fake `defmt-print` (`src/test/resources`) |
+| OpenOCD: the generated configuration, its ELF and GDB port per launch, the step following a renamed Cargo configuration, Attach offered on it | Headless RustRover |
+| OpenOCD 0.12.0 itself, with its dummy adapter | By hand: the TCL framing, `capture`, the attach argument list accepted and its TCL port opened, exit code 1 on a failed startup command. `read_memory`, `write_memory` and the `rtt channels` format are only known from the binary's strings, since they need a target |
+| `defmt-print` 1.2.0 | By hand: reads frames from stdin with `-e <elf>` on a real defmt ELF, and prints the two-line format the console parser handles (seen on its skipped-frame message; no real frames were at hand) |
 | RP2040 pin names | Against the SIO registers of rp-rs's `rp2040.svd`; no RP2040 at hand |
 | embedded-test crates and the test tree | Detection test; probe-rs accepts IntelliJ's libtest flags (from its source) |
 
-114 tests in total (`./gradlew test -PplatformTests=true`). The Plugin Verifier reports RustRover 2026.3 as compatible,
+123 tests in total (`./gradlew test -PplatformTests=true`). The Plugin Verifier reports RustRover 2026.3 and 2026.3.1.1 as compatible,
 with 12 usages of internal API, all in `DapDriverConfiguration`.
 
 ## Not verified
 
-Everything OpenOCD on a real chip: the launch itself (before-launch step, flashing, GDB attaching to a halted target),
-memory reads over the TCL port while GDB is attached and the target runs, and RTT (`rtt start` once the firmware has
-set up its control block). Live Watch and RTT input with real silicon, disassembly, RustRover's Memory View (empty in the one session it was
+Everything OpenOCD in a running IDE or on a real chip. In the IDE: the before-launch step on a Remote Debug
+configuration, the Rust plugin's build step called from it, and the tabs in the debug session. The build step was
+read in bytecode only: it builds in an environment of its own that shares the artifact list with the one it is given. On a chip: flashing, GDB attaching to the halted target, memory reads over the TCL port
+while GDB is attached and the target runs, `rtt start` once the firmware has set up its control block, and real defmt
+frames through `defmt-print`. Live Watch and RTT input with real silicon, disassembly, RustRover's Memory View (empty in the one session it was
 opened), Evaluate Expression on statics, Attach, core dumps, installing probe-rs from the IDE, Wokwi with a running
 simulation, the embedded-test tree, other chips and probes (in particular CMSIS-DAP v2, ST-Link and J-Link), macOS and
 Windows. CI and Marketplace publishing are configured but haven't run.

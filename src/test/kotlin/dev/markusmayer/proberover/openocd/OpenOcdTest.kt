@@ -1,14 +1,17 @@
 package dev.markusmayer.proberover.openocd
 
+import dev.markusmayer.proberover.elf.ElfSymbol
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.IOException
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class OpenOcdTest {
@@ -18,22 +21,88 @@ class OpenOcdTest {
         assertEquals(
             listOf(
                 "-f", "interface/cmsis-dap.cfg", "-f", "my target.cfg",
-                "-c", "gdb_port 3333", "-c", "tcl_port 6666", "-c", "set proberover_session t0k3n",
+                "-c", "gdb_port 50001", "-c", "tcl_port 50002", "-c", "telnet_port disabled", "-c", "set proberover_session t0k3n",
                 "-c", "program {/fw/my app} verify", "-c", "reset halt",
             ),
-            OpenOcd.arguments("-f interface/cmsis-dap.cfg -f \"my target.cfg\"", "/fw/my app", "t0k3n"),
+            OpenOcd.arguments("-f interface/cmsis-dap.cfg -f \"my target.cfg\"", "/fw/my app", "t0k3n", 50001, 50002, flash = true),
         )
     }
 
     @Test
-    fun `the built executable is the last artifact that has one`() {
-        val json = """
-            {"reason":"compiler-artifact","target":{"name":"dep"},"executable":null}
-            {"reason":"compiler-artifact","target":{"name":"app"},"executable":"/fw/target/thumbv6m-none-eabi/debug/app"}
-            {"reason":"build-finished","success":true}
-        """.trimIndent()
-        assertEquals("/fw/target/thumbv6m-none-eabi/debug/app", OpenOcd.builtExecutable(json))
-        assertNull(OpenOcd.builtExecutable("""{"reason":"build-finished","success":true}"""))
+    fun `attaching leaves the firmware alone`() {
+        assertEquals(
+            listOf("-f", "board.cfg", "-c", "gdb_port 1", "-c", "tcl_port 2", "-c", "telnet_port disabled", "-c", "set proberover_session t"),
+            OpenOcd.arguments("-f board.cfg", "/fw/app", "t", 1, 2, flash = false),
+        )
+    }
+
+    @Test
+    fun `up channels are read from OpenOCD's channel list`() {
+        val reply = "Channels: up=3, down=1\nUp-channels:\n0: Terminal 1024 0\n1: my log 512 2\n2:  0 0\nDown-channels:\n0: Terminal 16 0\n"
+        assertEquals(listOf(RttChannel(0, "Terminal"), RttChannel(1, "my log")), OpenOcd.rttUpChannels(reply))
+        assertEquals(emptyList<RttChannel>(), OpenOcd.rttUpChannels("rtt: Control block not available"))
+        assertEquals(emptyList<RttChannel>(), OpenOcd.rttUpChannels("Channels: up=0, down=0\nUp-channels:\nDown-channels:\n"))
+    }
+
+    /** RTT events as they arrive, for the tests below. */
+    private class Events : OpenOcdRtt.Listener {
+        val queue = LinkedBlockingQueue<String>()
+        override fun channel(channel: RttChannel, decoded: Boolean) { queue += "channel ${channel.index} ${channel.name} decoded=$decoded" }
+        override fun line(channel: Int, line: String) { queue += "$channel: $line" }
+        override fun message(text: String) { queue += "message: ${text.trim()}" }
+        fun next(): String = queue.poll(10, TimeUnit.SECONDS) ?: throw AssertionError("no RTT event")
+        /** The next events, in any order: channels are read on separate threads. */
+        fun next(count: Int): Set<String> = (1..count).map { next() }.toSet()
+    }
+
+    /** Runs the fake OpenOCD and connects to its TCL port, as the launcher does. */
+    private fun withFakeOpenOcd(block: (OpenOcdTcl) -> Unit) {
+        val port = ServerSocket(0).use { it.localPort }
+        val process = ProcessBuilder(FakeTools.openOcd(), "-c", "tcl_port $port", "-c", "set proberover_session t").redirectErrorStream(true).start()
+        try {
+            val deadline = System.nanoTime() + 10_000_000_000L
+            var socket: Socket? = null
+            while (socket == null) {
+                socket = try { Socket("127.0.0.1", port) } catch (e: IOException) {
+                    if (System.nanoTime() > deadline) throw e
+                    Thread.sleep(50)
+                    null
+                }
+            }
+            OpenOcdTcl(socket).use(block)
+        } finally {
+            process.destroy()
+        }
+    }
+
+    private val controlBlock = ElfSymbol("_SEGGER_RTT", 0x20000000, 48)
+
+    @Test
+    fun `RTT channels are found once the firmware is up, streamed, and take input`() = withFakeOpenOcd { tcl ->
+        val events = Events()
+        OpenOcdRtt(tcl, controlBlock, "/fw/app", FakeTools.defmtPrint(), events, pollMs = 10).use { rtt ->
+            assertTrue(rtt.start())
+            assertTrue("starting again is harmless", rtt.start())
+            assertEquals(
+                setOf(
+                    "channel 0 Terminal decoded=false", "0: hello from the target",
+                    "channel 1 defmt decoded=true", "1: 0.000001 INFO  decoded 3 bytes with /fw/app",
+                ),
+                events.next(4),
+            )
+            rtt.write(0, "ping")
+            assertEquals("0: echo: ping", events.next())
+        }
+    }
+
+    @Test
+    fun `a defmt channel without defmt-print says what is missing`() = withFakeOpenOcd { tcl ->
+        val events = Events()
+        OpenOcdRtt(tcl, controlBlock, "/fw/app", null, events, pollMs = 10).use { rtt ->
+            rtt.start()
+            val seen = events.next(4)
+            assertTrue(seen.toString(), "1: This channel carries defmt frames, and defmt-print isn't installed to decode them." in seen)
+        }
     }
 
     @Test

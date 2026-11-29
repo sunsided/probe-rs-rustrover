@@ -22,6 +22,7 @@ import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
+import dev.markusmayer.proberover.openocd.StartOpenOcdTaskProvider
 import dev.markusmayer.proberover.runconfig.ProbeRsLaunchTracker
 import dev.markusmayer.proberover.settings.ProbeRsConfigurable
 import dev.markusmayer.proberover.settings.ProbeRsProjectService
@@ -78,30 +79,30 @@ object ProbeRsNotifications {
     fun openSettings(project: Project) = ShowSettingsUtil.getInstance().showSettingsDialog(project, ProbeRsConfigurable::class.java)
 }
 
-/** Installs or updates probe-rs with cargo, in a Run tool window. */
+/** Installs or updates probe-rs, or another tool the plugin runs, with cargo, in a Run tool window. */
 object InstallProbeRs {
-    fun command(): GeneralCommandLine {
+    fun command(crate: String = "probe-rs-tools"): GeneralCommandLine {
         val cargo = findOnPath("cargo") ?: File(System.getProperty("user.home"), ".cargo/bin/cargo").path
         val binstall = findOnPath("cargo-binstall") ?: File(System.getProperty("user.home"), ".cargo/bin/cargo-binstall").takeIf { it.canExecute() }?.path
-        return if (binstall != null) GeneralCommandLine(cargo, "binstall", "-y", "probe-rs-tools")
-        else GeneralCommandLine(cargo, "install", "probe-rs-tools", "--locked")
+        return if (binstall != null) GeneralCommandLine(cargo, "binstall", "-y", crate)
+        else GeneralCommandLine(cargo, "install", crate, "--locked")
     }
 
-    fun run(project: Project) {
-        val commandLine = command()
+    fun run(project: Project, tool: String = "probe-rs") {
+        val commandLine = command(if (tool == "probe-rs") "probe-rs-tools" else tool)
         val handler = OSProcessHandler(commandLine)
         handler.addProcessListener(object : ProcessListener {
             override fun processTerminated(event: ProcessEvent) {
-                val ok = event.exitCode == 0 && project.service<ProbeRsProjectService>().probeRsExecutable() != null
+                val ok = event.exitCode == 0 && project.service<ProbeRsProjectService>().findExecutable(null, tool) != null
                 ProbeRsNotifications.group().createNotification(
-                    if (ok) "probe-rs installed" else "Installing probe-rs failed",
+                    if (ok) "$tool installed" else "Installing $tool failed",
                     if (ok) "Click Debug again to start debugging." else "See the Run window for details, or follow the installation guide.",
                     if (ok) NotificationType.INFORMATION else NotificationType.ERROR,
-                ).also { if (!ok) it.addAction(NotificationAction.createSimple("Installation guide") { BrowserUtil.browse(ProbeRsNotifications.INSTALL_GUIDE) }) }
+                ).also { if (!ok && tool == "probe-rs") it.addAction(NotificationAction.createSimple("Installation guide") { BrowserUtil.browse(ProbeRsNotifications.INSTALL_GUIDE) }) }
                     .notify(project)
             }
         })
-        RunContentExecutor(project, handler).withTitle("Install probe-rs").withActivateToolWindow(true).run()
+        RunContentExecutor(project, handler).withTitle("Install $tool").withActivateToolWindow(true).run()
     }
 
     private fun findOnPath(name: String): String? {
@@ -125,8 +126,8 @@ class CopyUdevRulesCommandAction : AnAction(), DumbAware {
 }
 
 /**
- * Debugs the selected Cargo run configuration by attaching to the firmware that's already running: no flashing,
- * no reset (DAP `attach`).
+ * Debugs the selected Cargo run configuration, or OpenOCD debug configuration, by attaching to the firmware that's
+ * already running: no flashing, no reset. The backend of that launch picks the request up from [ProbeRsLaunchTracker].
  */
 class AttachToRunningTargetAction : AnAction(), DumbAware {
     override fun actionPerformed(e: AnActionEvent) {
@@ -139,9 +140,10 @@ class AttachToRunningTargetAction : AnAction(), DumbAware {
     override fun update(e: AnActionEvent) {
         val project = e.project
         val selected = project?.let { RunManager.getInstance(it).selectedConfiguration?.configuration }
+        val openOcd = selected != null && StartOpenOcdTaskProvider.taskOf(selected) != null
         e.presentation.isEnabledAndVisible = project != null &&
-            runCatching { project.service<ProbeRsProjectService>().resolveTarget() }.getOrNull() != null
-        e.presentation.isEnabled = selected is CargoCommandConfiguration
+            (openOcd || runCatching { project.service<ProbeRsProjectService>().resolveTarget() }.getOrNull() != null)
+        e.presentation.isEnabled = e.presentation.isVisible && (openOcd || selected is CargoCommandConfiguration)
     }
 
     override fun getActionUpdateThread() = ActionUpdateThread.BGT

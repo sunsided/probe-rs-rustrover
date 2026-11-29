@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- OpenOCD as a second backend: a generated Remote Debug (GDB) configuration that builds, flashes through OpenOCD and
-  attaches GDB, with Peripherals and Live Watch over OpenOCD's TCL port and RTT channel 0 as plain text
+- OpenOCD as a second backend: a generated Remote Debug (GDB) configuration that builds with RustRover's own build,
+  flashes through OpenOCD and attaches GDB, or attaches without flashing. Peripherals and Live Watch read through
+  OpenOCD's TCL port; the debug session has an OpenOCD tab and an RTT tab per channel, defmt decoded by `defmt-print`
+- "Attach to Running Target with probe-rs" is now "Attach to Running Target" and serves both backends
 
 ## 0.1.0
 

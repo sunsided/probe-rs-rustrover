@@ -1,29 +1,34 @@
 package dev.markusmayer.proberover.openocd
 
+import com.intellij.execution.filters.TextConsoleBuilderFactory
 import com.intellij.execution.process.ProcessHandler
 import com.intellij.execution.ui.ConsoleView
 import com.intellij.execution.ui.ConsoleViewContentType
+import com.intellij.icons.AllIcons
+import com.intellij.notification.NotificationAction
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.xdebugger.XDebugSession
 import com.intellij.xdebugger.XDebuggerManager
 import com.intellij.xdebugger.XDebugSessionListener
+import dev.markusmayer.proberover.actions.InstallProbeRs
+import dev.markusmayer.proberover.actions.ProbeRsNotifications
 import dev.markusmayer.proberover.elf.ElfSymbol
 import dev.markusmayer.proberover.peripherals.MemoryAccess
 import dev.markusmayer.proberover.session.ProbeRsSessions
 import dev.markusmayer.proberover.session.RttPanel
 import dev.markusmayer.proberover.session.TargetSession
 import dev.markusmayer.proberover.session.addRttTab
-import java.net.ServerSocket
-import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
 /**
  * One OpenOCD process serving a Remote Debug (GDB) session: target memory for the tool windows over the TCL port, and
- * RTT channel 0 as a tab in the debug session.
+ * in the debug session an **OpenOCD** tab with its output and an RTT tab per channel.
  */
 class OpenOcdSession(
     private val project: Project,
@@ -32,25 +37,30 @@ class OpenOcdSession(
     override val programBinary: String,
     /** The firmware's `_SEGGER_RTT` control block, if it has one. */
     private val rttBlock: ElfSymbol?,
+    /** The `defmt-print` executable, if it is installed. */
+    private val defmtPrint: String?,
     private val process: ProcessHandler,
     private val tcl: OpenOcdTcl,
 ) : TargetSession, MemoryAccess by tcl {
 
     @Volatile private var ended = false
-    @Volatile private var rttSocket: Socket? = null
-    @Volatile private var rttSeen = false
+    @Volatile private var rtt: OpenOcdRtt? = null
 
     private val pendingOutput = StringBuilder()     // guarded by itself
     @Volatile private var console: ConsoleView? = null
 
     override val isConnected: Boolean get() = !ended && !process.isProcessTerminated
 
-    /** OpenOCD's own output and RTT setup problems, shown in the debug session's console once there is one. */
+    /** OpenOCD's own output and RTT setup problems, shown in the **OpenOCD** tab once there is one. */
     fun output(text: String) {
         val console = console
         if (console != null) console.print(text, ConsoleViewContentType.SYSTEM_OUTPUT)
         else synchronized(pendingOutput) { if (pendingOutput.length < 100_000) pendingOutput.append(text) }
     }
+
+    /** RTT for this session, reporting to [listener]; null when the firmware has no RTT control block. */
+    internal fun rtt(listener: OpenOcdRtt.Listener, pollMs: Long = 500): OpenOcdRtt? =
+        rttBlock?.let { OpenOcdRtt(tcl, it, programBinary, defmtPrint, listener, pollMs) }?.also { rtt = it }
 
     /**
      * GDB is attached: follow the debug session's pause and resume, and show OpenOCD's output and RTT. The IDE's
@@ -59,62 +69,65 @@ class OpenOcdSession(
     fun debugStarted(attempt: Int = 0): Unit = edt {
         if (ended) return@edt
         val xSession = XDebuggerManager.getInstance(project).debugSessions.lastOrNull { !it.isStopped && it.sessionName == configurationName }
-        if (xSession?.ui == null) {
+        val ui = xSession?.ui
+        if (xSession == null || ui == null) {
             if (attempt < 40) AppExecutorUtil.getAppScheduledExecutorService().schedule({ debugStarted(attempt + 1) }, 250, TimeUnit.MILLISECONDS)
             return@edt
         }
-        console = xSession.consoleView
+        val openOcdConsole = TextConsoleBuilderFactory.getInstance().createBuilder(project).console
+        val content = ui.createContent("dev.markusmayer.proberover.openocd", openOcdConsole.component, "OpenOCD", AllIcons.Debugger.Console, null)
+        content.isCloseable = false
+        Disposer.register(content, openOcdConsole)
+        ui.addContent(content)
+        console = openOcdConsole
         output(synchronized(pendingOutput) { pendingOutput.toString().also { pendingOutput.setLength(0) } })
+
+        val rtt = rtt(RttTabs(xSession))
+        // After a flash the target sits halted at reset, and the firmware sets RTT up only once it runs: so RTT is
+        // tried now, which is enough when attaching, and again each time the target resumes.
+        fun startRtt() {
+            if (rtt == null) return
+            ApplicationManager.getApplication().executeOnPooledThread {
+                runCatching { rtt.start() }.onFailure { if (!ended) output("RTT stopped: ${it.message}\n") }
+            }
+        }
         val sessions = ProbeRsSessions.get(project)
         xSession.addSessionListener(object : XDebugSessionListener {
             override fun sessionPaused() = edt { sessions.publisher().targetHalted(this@OpenOcdSession) }
-            override fun sessionResumed() = edt { sessions.publisher().targetResumed(this@OpenOcdSession) }
+            override fun sessionResumed() {
+                startRtt()
+                edt { sessions.publisher().targetResumed(this@OpenOcdSession) }
+            }
         })
-        val rttBlock = rttBlock ?: return@edt
-        val panel = RttPanel(project, 0) { text ->
-            CompletableFuture.supplyAsync {
-                val out = rttSocket?.getOutputStream() ?: throw IllegalStateException("RTT isn't connected yet")
-                out.write((text + "\n").toByteArray())
-                out.flush()
+        startRtt()
+    }
+
+    /** An RTT tab per channel in the debug session. */
+    private inner class RttTabs(private val xSession: XDebugSession) : OpenOcdRtt.Listener {
+        private val panels = HashMap<Int, RttPanel>() // EDT only
+
+        override fun channel(channel: RttChannel, decoded: Boolean) {
+            if (decoded && defmtPrint == null) offerDefmtPrint()
+            edt {
+                val write: ((String) -> CompletableFuture<Unit>)? =
+                    if (decoded) null else { text -> CompletableFuture.supplyAsync { rtt?.write(channel.index, text) ?: Unit } }
+                val panel = RttPanel(project, channel.index, write)
+                if (xSession.addRttTab(panel, channel.name, select = false)) panels[channel.index] = panel else Disposer.dispose(panel)
             }
         }
-        if (!xSession.addRttTab(panel, null, select = false)) {
-            Disposer.dispose(panel)
-            return@edt
-        }
-        ApplicationManager.getApplication().executeOnPooledThread {
-            runCatching { streamRtt(rttBlock, panel) }.onFailure { if (!ended) output("RTT stopped: ${it.message}\n") }
-        }
+
+        override fun line(channel: Int, line: String) = edt { panels[channel]?.printLine(line + "\n") }
+
+        override fun message(text: String) = output(text)
     }
 
-    /** Runs an OpenOCD command for RTT; whatever it answers is an error message. */
-    private fun rtt(command: String) {
-        tcl.command(command).trim().takeIf { it.isNotEmpty() }?.let { output("$command: $it\n") }
-    }
-
-    // shortcut: channel 0 only, as plain text; add `rtt channels` discovery for more, and defmt-print for defmt.
-    private fun streamRtt(block: ElfSymbol, panel: RttPanel) {
-        val port = ServerSocket(0).use { it.localPort }
-        rtt("rtt setup 0x${block.address.toString(16)} ${block.size} \"SEGGER RTT\"")
-        rtt("rtt server start $port 0")
-        val socket = Socket("127.0.0.1", port).also { rttSocket = it }
-        ApplicationManager.getApplication().executeOnPooledThread { runCatching { startRttOnceInitialised() } }
-        socket.getInputStream().bufferedReader().forEachLine { line ->
-            rttSeen = true
-            edt { panel.printLine(line + "\n") }
-        }
-    }
-
-    /** The firmware fills in the control block after it starts, so `rtt start` is repeated until it finds one. */
-    private fun startRttOnceInitialised() {
-        repeat(120) {
-            if (ended || rttSeen) return
-            tcl.command("rtt start")
-            val up = Regex("up=(\\d+)").find(tcl.command("capture \"rtt channels\""))?.groupValues?.get(1)?.toIntOrNull()
-            if (up != null && up > 0) return
-            Thread.sleep(500)
-        }
-        output("RTT: OpenOCD found no control block within a minute.\n")
+    private fun offerDefmtPrint() {
+        ProbeRsNotifications.group().createNotification(
+            "defmt-print is needed for defmt logs",
+            "OpenOCD delivers defmt frames undecoded. Install <code>defmt-print</code> and debug again to read them.",
+            NotificationType.WARNING,
+        ).addAction(NotificationAction.createSimpleExpiring("Install defmt-print") { InstallProbeRs.run(project, "defmt-print") })
+            .notify(project)
     }
 
     /** Waits for OpenOCD to exit after [end], so its ports are free for the next one. */
@@ -126,7 +139,7 @@ class OpenOcdSession(
     fun end() {
         if (ended) return
         ended = true
-        runCatching { rttSocket?.close() }
+        rtt?.close()
         tcl.close()
         process.destroyProcess()
         edt { ProbeRsSessions.get(project).ended(this) }

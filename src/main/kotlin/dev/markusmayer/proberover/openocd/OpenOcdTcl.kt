@@ -1,6 +1,5 @@
 package dev.markusmayer.proberover.openocd
 
-import com.google.gson.JsonParser
 import com.intellij.util.execution.ParametersListUtil
 import dev.markusmayer.proberover.peripherals.MemoryAccess
 import java.io.BufferedInputStream
@@ -13,41 +12,41 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
-/** What the plugin passes to OpenOCD and Cargo and reads back from them. */
+/** An RTT up channel, as OpenOCD lists it. */
+data class RttChannel(val index: Int, val name: String)
+
+/** What the plugin passes to OpenOCD and reads back from it. */
 object OpenOcd {
-    const val GDB_PORT = 3333
-    const val TCL_PORT = 6666
     const val TOKEN_VARIABLE = "proberover_session"
 
     /**
-     * OpenOCD's arguments: the user's adapter and target selection, then flash [elf] and leave the chip halted at its
-     * reset vector for GDB. A failed `program` ends OpenOCD, which is how a failed launch is noticed. [token] tells
-     * our OpenOCD from another one that already holds the TCL port.
+     * OpenOCD's arguments: the user's adapter and target selection and this launch's ports, then, with [flash], flash
+     * [elf] and leave the chip halted at its reset vector for GDB. Without it the running firmware is left alone.
+     * A failed `program` ends OpenOCD, which is how a failed launch is noticed. [token] tells our OpenOCD from another
+     * one that answers on the same port.
      */
-    fun arguments(userArgs: String, elf: String, token: String): List<String> =
+    fun arguments(userArgs: String, elf: String, token: String, gdbPort: Int, tclPort: Int, flash: Boolean): List<String> =
         ParametersListUtil.parse(userArgs) + listOf(
-            "-c", "gdb_port $GDB_PORT",
-            "-c", "tcl_port $TCL_PORT",
+            "-c", "gdb_port $gdbPort",
+            "-c", "tcl_port $tclPort",
+            "-c", "telnet_port disabled",
             "-c", "set $TOKEN_VARIABLE $token",
-            "-c", "program {$elf} verify",
-            "-c", "reset halt",
-        )
+        ) + if (flash) listOf("-c", "program {$elf} verify", "-c", "reset halt") else emptyList()
 
     /**
-     * `cargo build` arguments that build what a Cargo run configuration runs, from its Cargo [parameters]: those of
-     * `run --release --bin app -- …` without the command and without the firmware's own arguments.
+     * The up channels in the output of `rtt channels`, which lists them as `<index>: <name> <size> <flags>` between
+     * `Up-channels:` and `Down-channels:`. Channels without a buffer aren't in use and are left out.
      */
-    // shortcut: only the parameters are carried over, not the configuration's toolchain channel or environment;
-    // build through the Rust plugin's build pipeline if those start to matter.
-    fun cargoBuildArgs(parameters: List<String>): List<String> = listOf("build") + parameters
+    fun rttUpChannels(reply: String): List<RttChannel> =
+        reply.lineSequence().map(String::trim)
+            .dropWhile { it != "Up-channels:" }.drop(1)
+            .takeWhile { it != "Down-channels:" }
+            .mapNotNull { RTT_CHANNEL.matchEntire(it) }
+            .filter { it.groupValues[3].toLong() > 0 }
+            .map { RttChannel(it.groupValues[1].toInt(), it.groupValues[2]) }
+            .toList()
 
-    /** The executable Cargo built, from `cargo build --message-format=json` output: the last artifact that has one. */
-    fun builtExecutable(cargoJson: String): String? =
-        cargoJson.lineSequence().filter { it.startsWith("{") }.mapNotNull { line ->
-            val message = runCatching { JsonParser.parseString(line).asJsonObject }.getOrNull() ?: return@mapNotNull null
-            if (message.get("reason")?.asString != "compiler-artifact") return@mapNotNull null
-            message.get("executable")?.takeIf { it.isJsonPrimitive }?.asString
-        }.lastOrNull()
+    private val RTT_CHANNEL = Regex("""(\d+): (.*) (\d+) (\d+)""")
 
     /** Bytes per access: whole words where the range allows it, since many peripheral registers only take those. */
     fun accessWidth(address: Long, count: Int): Int = if (address % 4 == 0L && count % 4 == 0) 4 else 1
