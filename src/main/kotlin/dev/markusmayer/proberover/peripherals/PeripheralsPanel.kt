@@ -21,9 +21,9 @@ import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.TreeUIHelper
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.treeStructure.Tree
-import dev.markusmayer.proberover.session.ProbeRsSession
 import dev.markusmayer.proberover.session.ProbeRsSessionListener
 import dev.markusmayer.proberover.session.ProbeRsSessions
+import dev.markusmayer.proberover.session.TargetSession
 import dev.markusmayer.proberover.settings.ProbeRsConfigurable
 import dev.markusmayer.proberover.settings.ProbeRsProjectService
 import dev.markusmayer.proberover.svd.RegisterValues
@@ -45,15 +45,10 @@ import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
 import javax.swing.tree.TreePath
 
-/** Reads target memory for the Peripherals view. [ProbeRsSession] in the IDE; a fake in tests. */
+/** Reads target memory for the tool windows. A debug session in the IDE; a fake in tests. */
 interface MemoryAccess {
     fun read(address: Long, count: Int): CompletableFuture<ByteArray>
     fun write(address: Long, data: ByteArray): CompletableFuture<Unit>
-}
-
-private class SessionMemory(val session: ProbeRsSession) : MemoryAccess {
-    override fun read(address: Long, count: Int) = session.readMemory(address, count)
-    override fun write(address: Long, data: ByteArray) = session.writeMemory(address, data)
 }
 
 /**
@@ -79,9 +74,9 @@ class PeripheralsPanel(private val project: Project) : Disposable {
         cellRenderer = Renderer()
     }
 
-    /** Memory access override for tests; otherwise the active probe-rs session. */
+    /** Memory access override for tests; otherwise the current debug session. */
     var memoryOverride: MemoryAccess? = null
-    private val memory: MemoryAccess? get() = memoryOverride ?: ProbeRsSessions.get(project).active?.let(::SessionMemory)
+    private val memory: MemoryAccess? get() = memoryOverride ?: ProbeRsSessions.get(project).current
 
     var device: SvdDevice? = null
         private set
@@ -141,9 +136,9 @@ class PeripheralsPanel(private val project: Project) : Disposable {
             }
         })
         project.messageBus.connect(this).subscribe(ProbeRsSessionListener.TOPIC, object : ProbeRsSessionListener {
-            override fun sessionStarted(session: ProbeRsSession) { loadDevice(); refreshExpanded() }
-            override fun targetHalted(session: ProbeRsSession) = refreshExpanded()
-            override fun sessionEnded(session: ProbeRsSession) = tree.repaint()
+            override fun sessionStarted(session: TargetSession) { loadDevice(); refreshExpanded() }
+            override fun targetHalted(session: TargetSession) = refreshExpanded()
+            override fun sessionEnded(session: TargetSession) = tree.repaint()
         })
         loadDevice()
     }

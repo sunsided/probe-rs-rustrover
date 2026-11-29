@@ -16,10 +16,13 @@ import com.intellij.openapi.ui.SimpleToolWindowPanel
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.JBUI
+import com.intellij.xdebugger.XDebugSession
+import com.intellij.xdebugger.XDebuggerManager
 import dev.markusmayer.proberover.defmt.DefmtConsoleFilter
 import dev.markusmayer.proberover.defmt.DefmtLevel
 import dev.markusmayer.proberover.defmt.DefmtLineParser
 import java.awt.BorderLayout
+import java.util.concurrent.CompletableFuture
 import javax.swing.JPanel
 
 /**
@@ -28,8 +31,9 @@ import javax.swing.JPanel
  */
 class RttPanel(
     private val project: Project,
-    private val session: ProbeRsSession?,
     val channel: Int,
+    /** Sends a line to the target's down channel; null when there is no session to send it to. */
+    private val write: ((String) -> CompletableFuture<Unit>)?,
 ) : Disposable {
 
     val console: ConsoleView = TextConsoleBuilderFactory.getInstance().createBuilder(project).apply {
@@ -78,13 +82,13 @@ class RttPanel(
     @Volatile private var lastLevel: DefmtLevel? = null
 
     private fun send(text: String) {
-        val session = session
-        if (session == null) {
-            console.print("Not connected to a probe-rs session.\n", ConsoleViewContentType.ERROR_OUTPUT)
+        val write = write
+        if (write == null) {
+            console.print("Not connected to a debug session.\n", ConsoleViewContentType.ERROR_OUTPUT)
             return
         }
         console.print("> $text\n", ConsoleViewContentType.USER_INPUT)
-        session.rttWrite(channel, text).whenComplete { _, error ->
+        write(text).whenComplete { _, error ->
             if (error != null) {
                 ApplicationManager.getApplication().invokeLater {
                     console.print("Couldn't send: ${error.cause?.message ?: error.message}\n", ConsoleViewContentType.ERROR_OUTPUT)
@@ -107,4 +111,32 @@ class RttPanel(
     }
 
     override fun dispose() = Unit
+}
+
+/**
+ * The running IDE debug session named after [configurationName] if there is one, otherwise the current session.
+ */
+internal fun findDebugSession(project: Project, configurationName: String?): XDebugSession? {
+    val manager = XDebuggerManager.getInstance(project)
+    val running = manager.debugSessions.filter { !it.isStopped }
+    return running.lastOrNull { it.sessionName == configurationName }
+        ?: manager.currentSession?.takeIf { !it.isStopped }
+        ?: running.lastOrNull()
+}
+
+/** Adds [panel] as an RTT tab of this debug session. The tab goes away with the session, and takes the console with it. */
+internal fun XDebugSession.addRttTab(panel: RttPanel, name: String?, select: Boolean): Boolean {
+    val ui = ui ?: return false
+    val content = ui.createContent(
+        "dev.markusmayer.proberover.rtt.${panel.channel}",
+        panel.component,
+        if (name.isNullOrBlank()) "RTT ${panel.channel}" else "RTT: $name",
+        AllIcons.Debugger.Console,
+        panel.console.preferredFocusableComponent,
+    )
+    content.isCloseable = false
+    Disposer.register(content, panel)
+    ui.addContent(content)
+    if (select) ui.selectAndFocus(content, false, false)
+    return true
 }

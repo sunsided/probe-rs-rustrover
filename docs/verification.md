@@ -36,15 +36,18 @@ on some stops of this Cortex-M0).
 | Settings, per-run-configuration overrides that follow renames | Headless: apply/reset, renames, fake `probe-rs` executable |
 | Copy probe-rs Diagnostics (never includes the remote token) | Headless test, token check |
 | Wokwi: Remote Debug (GDB) configuration from `wokwi.toml` | Headless: configuration created and serialized |
+| OpenOCD: arguments, memory over the TCL port, the generated configuration and its before-launch step | Unit tests against a fake TCL server; headless: configuration and step created. The TCL framing and the `read_memory`/`write_memory` commands were checked against OpenOCD 0.12.0 with its dummy adapter |
 | RP2040 pin names | Against the SIO registers of rp-rs's `rp2040.svd`; no RP2040 at hand |
 | embedded-test crates and the test tree | Detection test; probe-rs accepts IntelliJ's libtest flags (from its source) |
 
-107 tests in total (`./gradlew test -PplatformTests=true`). The Plugin Verifier reports RustRover 2026.3 as compatible,
+114 tests in total (`./gradlew test -PplatformTests=true`). The Plugin Verifier reports RustRover 2026.3 as compatible,
 with 12 usages of internal API, all in `DapDriverConfiguration`.
 
 ## Not verified
 
-Live Watch and RTT input with real silicon, disassembly, RustRover's Memory View (empty in the one session it was
+Everything OpenOCD on a real chip: the launch itself (before-launch step, flashing, GDB attaching to a halted target),
+memory reads over the TCL port while GDB is attached and the target runs, and RTT (`rtt start` once the firmware has
+set up its control block). Live Watch and RTT input with real silicon, disassembly, RustRover's Memory View (empty in the one session it was
 opened), Evaluate Expression on statics, Attach, core dumps, installing probe-rs from the IDE, Wokwi with a running
 simulation, the embedded-test tree, other chips and probes (in particular CMSIS-DAP v2, ST-Link and J-Link), macOS and
 Windows. CI and Marketplace publishing are configured but haven't run.

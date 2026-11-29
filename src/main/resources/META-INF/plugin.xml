@@ -33,6 +33,7 @@
         <postStartupActivity implementation="dev.markusmayer.proberover.startup.ProbeRsStartupActivity"/>
         <toolWindow id="Live Watch" anchor="bottom" secondary="true" canCloseContents="false"
                     factoryClass="dev.markusmayer.proberover.watch.LiveWatchToolWindowFactory"/>
+        <stepsBeforeRunProvider implementation="dev.markusmayer.proberover.openocd.StartOpenOcdTaskProvider"/>
         <consoleFilterProvider implementation="dev.markusmayer.proberover.defmt.DefmtConsoleFilterProvider"/>
         <projectConfigurable parentId="build" id="dev.markusmayer.proberover.settings" displayName="probe-rs"
                              instance="dev.markusmayer.proberover.settings.ProbeRsConfigurable"/>
@@ -54,6 +55,9 @@
             <action id="dev.markusmayer.proberover.CreateWokwiDebugConfiguration" class="dev.markusmayer.proberover.wokwi.CreateWokwiDebugConfigurationAction"
                     text="Create Wokwi Debug Configuration"
                     description="Create a Remote Debug configuration that attaches GDB to the Wokwi simulator (from wokwi.toml)"/>
+            <action id="dev.markusmayer.proberover.CreateOpenOcdDebugConfiguration" class="dev.markusmayer.proberover.openocd.CreateOpenOcdDebugConfigurationAction"
+                    text="Create OpenOCD Debug Configuration"
+                    description="Create a Remote Debug configuration that builds the selected Cargo configuration, flashes it through OpenOCD and attaches GDB"/>
             <action id="dev.markusmayer.proberover.DownloadSvd" class="dev.markusmayer.proberover.svd.DownloadSvdAction"
                     text="Download SVD File" description="Find the chip's SVD file on GitHub (atsamd-rs, rp-rs, cmsis-svd-data) and use it"/>
             <action id="dev.markusmayer.proberover.SaveCoreDump" class="dev.markusmayer.proberover.actions.SaveCoreDumpAction"

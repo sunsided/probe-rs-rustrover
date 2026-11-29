@@ -39,4 +39,33 @@ class WokwiInRustRoverTest : BasePlatformTestCase() {
             RunManager.getInstance(project).removeConfiguration(settings)
         }
     }
+
+    fun `test a Cargo run command becomes a build of the same binary`() {
+        val holder = org.rust.cargo.runconfig.command.CargoParametersHolder("run --release --bin app -- --flag")
+        assertEquals(
+            listOf("build", "--release", "--bin", "app"),
+            dev.markusmayer.proberover.openocd.OpenOcd.cargoBuildArgs(holder.commandParameters.getParameters()),
+        )
+    }
+
+    fun `test an OpenOCD configuration carries its build and flash step`() {
+        val settings = WokwiDebugConfiguration.createOrUpdate(project, "OpenOCD: blinky", 3333, "")!!
+        try {
+            val task = dev.markusmayer.proberover.openocd.StartOpenOcdTaskProvider().createTask(settings.configuration)!!.apply {
+                isEnabled = true
+                cargoArgs = "build --release"
+                workingDirectory = "/fw"
+            }
+            val state = com.intellij.util.xmlb.XmlSerializer.serialize(task.state)
+            val restored = dev.markusmayer.proberover.openocd.StartOpenOcdTask().apply {
+                loadState(com.intellij.util.xmlb.XmlSerializer.deserialize(state, dev.markusmayer.proberover.openocd.StartOpenOcdTask.State::class.java))
+            }
+            assertEquals("build --release", restored.cargoArgs)
+            assertEquals("/fw", restored.workingDirectory)
+            com.intellij.execution.RunManagerEx.getInstanceEx(project).setBeforeRunTasks(settings.configuration, listOf(task))
+            assertEquals(listOf(task), com.intellij.execution.RunManagerEx.getInstanceEx(project).getBeforeRunTasks(settings.configuration))
+        } finally {
+            RunManager.getInstance(project).removeConfiguration(settings)
+        }
+    }
 }

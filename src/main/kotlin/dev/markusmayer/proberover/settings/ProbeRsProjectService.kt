@@ -44,6 +44,10 @@ class ProbeRsProjectService(private val project: Project) : PersistentStateCompo
         var remoteHost: String? = null
         /** The one-time "embedded project detected" notification was shown. */
         var introShown: Boolean = false
+        /** The OpenOCD executable; null searches `PATH`. */
+        var openOcdPath: String? = null
+        /** OpenOCD arguments that select the adapter and the target, e.g. `-f interface/cmsis-dap.cfg -f target/at91samdXX.cfg`. */
+        var openOcdArgs: String? = null
         /** Overrides per Cargo run configuration, keyed by configuration name. */
         var perConfiguration: MutableMap<String, EmbeddedRunSettings> = LinkedHashMap()
     }
@@ -106,9 +110,14 @@ class ProbeRsProjectService(private val project: Project) : PersistentStateCompo
             .toList()
     }
 
-    fun probeRsExecutable(): String? {
-        state.probeRsPath?.takeIf { it.isNotBlank() && Path.of(it).exists() }?.let { return it }
-        val exe = if (isWindows()) "probe-rs.exe" else "probe-rs"
+    fun probeRsExecutable(): String? = findExecutable(state.probeRsPath, "probe-rs")
+
+    fun openOcdExecutable(): String? = findExecutable(state.openOcdPath, "openocd")
+
+    /** [configured] if it exists, otherwise [name] on `PATH` or in `~/.cargo/bin`. */
+    fun findExecutable(configured: String?, name: String): String? {
+        configured?.takeIf { it.isNotBlank() && Path.of(it).exists() }?.let { return it }
+        val exe = if (isWindows()) "$name.exe" else name
         val dirs = System.getenv("PATH").orEmpty().split(File.pathSeparator).filter { it.isNotBlank() } +
             Path.of(System.getProperty("user.home"), ".cargo", "bin").toString()
         return dirs.asSequence().map { Path.of(it, exe) }.firstOrNull { Files.isExecutable(it) }?.toString()

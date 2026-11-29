@@ -24,9 +24,9 @@ import com.intellij.util.ui.UIUtil
 import dev.markusmayer.proberover.elf.ElfSymbol
 import dev.markusmayer.proberover.elf.ElfSymbols
 import dev.markusmayer.proberover.peripherals.MemoryAccess
-import dev.markusmayer.proberover.session.ProbeRsSession
 import dev.markusmayer.proberover.session.ProbeRsSessionListener
 import dev.markusmayer.proberover.session.ProbeRsSessions
+import dev.markusmayer.proberover.session.TargetSession
 import dev.markusmayer.proberover.svd.RegisterValues
 import java.awt.BasicStroke
 import java.awt.Graphics
@@ -52,15 +52,9 @@ class LiveWatchPanel(private val project: Project) : Disposable {
     /** The ELF the symbols were read from, as path and modification time: a rebuild keeps the path. */
     private var symbolsFrom: String? = null
 
-    /** Memory access override for tests; otherwise the active probe-rs session. */
+    /** Memory access override for tests; otherwise the current debug session. */
     var memoryOverride: MemoryAccess? = null
-    private val memory: MemoryAccess?
-        get() = memoryOverride ?: ProbeRsSessions.get(project).active?.let { s ->
-            object : MemoryAccess {
-                override fun read(address: Long, count: Int) = s.readMemory(address, count)
-                override fun write(address: Long, data: ByteArray) = s.writeMemory(address, data)
-            }
-        }
+    private val memory: MemoryAccess? get() = memoryOverride ?: ProbeRsSessions.get(project).current
 
     private var sampling = false
     private var inFlight = 0
@@ -127,12 +121,12 @@ class LiveWatchPanel(private val project: Project) : Disposable {
     init {
         table.emptyText.text = "Add a global variable or an address to watch it while the target runs"
         project.messageBus.connect(this).subscribe(ProbeRsSessionListener.TOPIC, object : ProbeRsSessionListener {
-            override fun sessionStarted(session: ProbeRsSession) = loadSymbols(session.programBinary)
+            override fun sessionStarted(session: TargetSession) = loadSymbols(session.programBinary)
             // The ELF path is known once probe-rs was asked to launch it, usually after the session started.
-            override fun targetHalted(session: ProbeRsSession) = loadSymbols(session.programBinary)
-            override fun sessionEnded(session: ProbeRsSession) = setSampling(false)
+            override fun targetHalted(session: TargetSession) = loadSymbols(session.programBinary)
+            override fun sessionEnded(session: TargetSession) = setSampling(false)
         })
-        ProbeRsSessions.get(project).active?.programBinary?.let(::loadSymbols)
+        ProbeRsSessions.get(project).current?.programBinary?.let(::loadSymbols)
     }
 
     fun setSampling(on: Boolean) {
@@ -151,7 +145,7 @@ class LiveWatchPanel(private val project: Project) : Disposable {
 
     /** The symbols of the session's firmware, read again if it was rebuilt since. */
     private fun currentSymbols(): List<ElfSymbol> {
-        val elf = ProbeRsSessions.get(project).active?.programBinary ?: return symbols
+        val elf = ProbeRsSessions.get(project).current?.programBinary ?: return symbols
         val key = symbolsKey(elf)
         if (key != symbolsFrom) {
             symbols = runCatching { ElfSymbols.read(File(elf)) }.getOrDefault(emptyList())
