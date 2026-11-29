@@ -29,6 +29,22 @@ class OpenOcdTest {
     }
 
     @Test
+    fun `an attach request only serves the launch it was made for`() {
+        val tracker = dev.markusmayer.proberover.runconfig.ProbeRsLaunchTracker()
+        tracker.requestAttach("OpenOCD: blinky")
+        assertTrue(tracker.consumeAttach("OpenOCD: blinky"))
+        assertTrue("handed out once", !tracker.consumeAttach("OpenOCD: blinky"))
+
+        // The attach launch of another configuration never came about: this Debug must flash, and so must the next.
+        tracker.requestAttach("blinky")
+        assertTrue(!tracker.consumeAttach("OpenOCD: blinky"))
+        assertTrue(!tracker.consumeAttach("blinky"))
+
+        tracker.requestAttach("blinky")
+        assertTrue("a backend that can't name its launch still attaches", tracker.consumeAttach(null))
+    }
+
+    @Test
     fun `attaching leaves the firmware alone`() {
         assertEquals(
             listOf("-f", "board.cfg", "-c", "gdb_port 1", "-c", "tcl_port 2", "-c", "telnet_port disabled", "-c", "set proberover_session t"),

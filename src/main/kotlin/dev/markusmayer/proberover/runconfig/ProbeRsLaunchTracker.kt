@@ -20,18 +20,23 @@ class ProbeRsLaunchTracker {
     private data class Launch(val configurationName: String, val atNanos: Long)
 
     @Volatile private var last: Launch? = null
-    @Volatile private var attachRequestedAt: Long? = null
+    @Volatile private var attach: Launch? = null
 
-    /** The next debug launch should attach to the running firmware instead of flashing it. */
-    fun requestAttach() {
-        attachRequestedAt = System.nanoTime()
+    /** The debug launch of [configurationName] that follows should attach to the running firmware instead of flashing it. */
+    fun requestAttach(configurationName: String) {
+        attach = Launch(configurationName, System.nanoTime())
     }
 
-    /** Whether an attach was requested in the last minute. Handed out once. */
-    fun consumeAttach(): Boolean {
-        val at = attachRequestedAt ?: return false
-        attachRequestedAt = null
-        return System.nanoTime() - at < 60_000_000_000L
+    /**
+     * Whether an attach was requested in the last minute for the launch of [configurationName]; null when the caller
+     * can't tell which configuration it serves. Handed out once: any launch uses the request up, so one that was meant
+     * for a launch that never came about can't turn a later Debug of another configuration into an attach.
+     */
+    fun consumeAttach(configurationName: String?): Boolean {
+        val request = attach ?: return false
+        attach = null
+        return System.nanoTime() - request.atNanos < 60_000_000_000L &&
+            (configurationName == null || configurationName == request.configurationName)
     }
 
     fun record(configurationName: String) {
@@ -58,8 +63,11 @@ class ProbeRsExecutionListener(private val project: Project) : ExecutionListener
     override fun processStarted(executorId: String, env: ExecutionEnvironment, handler: ProcessHandler) =
         project.service<OpenOcdLauncher>().debugStarted(env.runProfile.name)
 
-    override fun processNotStarted(executorId: String, env: ExecutionEnvironment) =
+    override fun processNotStarted(executorId: String, env: ExecutionEnvironment) {
+        // A launch that failed before its backend asked must not leave its attach request to the next Debug.
+        project.service<ProbeRsLaunchTracker>().consumeAttach(env.runProfile.name)
         project.service<OpenOcdLauncher>().debugEnded(env.runProfile.name)
+    }
 
     override fun processTerminated(executorId: String, env: ExecutionEnvironment, handler: ProcessHandler, exitCode: Int) =
         project.service<OpenOcdLauncher>().debugEnded(env.runProfile.name)

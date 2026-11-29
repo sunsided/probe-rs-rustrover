@@ -133,7 +133,7 @@ class AttachToRunningTargetAction : AnAction(), DumbAware {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val settings = RunManager.getInstance(project).selectedConfiguration ?: return
-        project.service<ProbeRsLaunchTracker>().requestAttach()
+        project.service<ProbeRsLaunchTracker>().requestAttach(settings.name)
         ProgramRunnerUtil.executeConfiguration(settings, DefaultDebugExecutor.getDebugExecutorInstance())
     }
 

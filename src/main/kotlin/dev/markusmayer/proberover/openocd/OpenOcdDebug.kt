@@ -93,7 +93,7 @@ class OpenOcdLauncher(private val project: Project) {
     fun start(context: DataContext, configuration: RunConfiguration, environment: ExecutionEnvironment, task: StartOpenOcdTask): Boolean {
         // First of all: the request expires after a minute, and a build can take longer. An attach that turned into
         // a launch would flash and reset the firmware the user wanted to look at.
-        val attach = project.service<ProbeRsLaunchTracker>().consumeAttach()
+        val attach = project.service<ProbeRsLaunchTracker>().consumeAttach(configuration.name)
         session?.let {
             it.end()
             it.waitForExit()

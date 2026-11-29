@@ -43,7 +43,7 @@ on some stops of this Cortex-M0).
 | RP2040 pin names | Against the SIO registers of rp-rs's `rp2040.svd`; no RP2040 at hand |
 | embedded-test crates and the test tree | Detection test; probe-rs accepts IntelliJ's libtest flags (from its source) |
 
-123 tests in total (`./gradlew test -PplatformTests=true`). The Plugin Verifier reports RustRover 2026.3 and 2026.3.1.1 as compatible,
+124 tests in total (`./gradlew test -PplatformTests=true`). The Plugin Verifier reports RustRover 2026.3 and 2026.3.1.1 as compatible,
 with 12 usages of internal API, all in `DapDriverConfiguration`.
 
 ## Not verified
