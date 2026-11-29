@@ -7,6 +7,7 @@ import java.io.InputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -35,36 +36,54 @@ class OpenOcdRtt(
     }
 
     @Volatile private var closed = false
-    private var configured = false  // guarded by this
-    private var started = false     // guarded by this
+    private val starting = AtomicBoolean()
+    private var configured = false  // only touched while [starting]
+    @Volatile private var started = false
+    private var reported = ""       // only touched while [starting]
     private val sockets = ConcurrentHashMap<Int, Socket>()
     private val decoders = ConcurrentHashMap<Int, Process>()
 
     /**
      * Looks for the firmware's channels for a few seconds and starts reading them. True once RTT runs; false when the
      * firmware hasn't set up its control block yet, which it only does while running: call again when the target
-     * resumes.
+     * resumes. Also false while another call is still looking: every step resumes the target, and the calls shouldn't
+     * queue up.
      */
-    @Synchronized
     fun start(): Boolean {
         if (started) return true
-        if (!configured) {
-            command("rtt setup 0x${block.address.toString(16)} ${block.size} \"SEGGER RTT\"")
-            configured = true
+        if (!starting.compareAndSet(false, true)) return false
+        try {
+            if (!configured) {
+                command("rtt setup 0x${block.address.toString(16)} ${block.size} \"SEGGER RTT\"")
+                configured = true
+            }
+            val channels = waitForChannels()
+            if (channels.isEmpty()) return false
+            started = true
+            // One channel failing shouldn't cost the others, and trying it again would only fail again.
+            for (channel in channels) {
+                try {
+                    open(channel)
+                } catch (e: IOException) {
+                    sockets.remove(channel.index)?.let { runCatching { it.close() } }
+                    listener.message("RTT channel ${channel.index} (${channel.name}): ${e.message}\n")
+                }
+            }
+            if (closed) close() // closed meanwhile: it didn't see the sockets opened since
+            return true
+        } finally {
+            starting.set(false)
         }
-        val channels = waitForChannels()
-        if (channels.isEmpty()) return false
-        started = true
-        for (channel in channels) {
-            val port = ServerSocket(0).use { it.localPort }
-            command("rtt server start $port ${channel.index}")
-            val socket = Socket("127.0.0.1", port).also { sockets[channel.index] = it }
-            val decoded = channel.name == DEFMT_CHANNEL
-            listener.channel(channel, decoded)
-            if (!decoded) lines(socket.getInputStream(), "RTT ${channel.index}") { listener.line(channel.index, it) }
-            else decode(channel.index, socket)
-        }
-        return true
+    }
+
+    private fun open(channel: RttChannel) {
+        val port = ServerSocket(0).use { it.localPort }
+        command("rtt server start $port ${channel.index}")
+        val socket = Socket("127.0.0.1", port).also { sockets[channel.index] = it }
+        val decoded = channel.name == DEFMT_CHANNEL
+        listener.channel(channel, decoded)
+        if (!decoded) lines(socket.getInputStream(), "RTT ${channel.index}") { listener.line(channel.index, it) }
+        else decode(channel.index, socket)
     }
 
     /** Sends a line to the down channel with the same number as the up channel [channel]. */
@@ -76,12 +95,18 @@ class OpenOcdRtt(
 
     /** The firmware fills in the control block after it starts, so `rtt start` is repeated until channels show up. */
     private fun waitForChannels(): List<RttChannel> {
+        var reply = ""
         repeat(ATTEMPTS) {
             if (closed) return emptyList()
-            tcl.command("rtt start")
+            reply = tcl.command("rtt start").trim()
             val channels = OpenOcd.rttUpChannels(tcl.command("capture \"rtt channels\""))
             if (channels.isNotEmpty()) return channels
             Thread.sleep(pollMs)
+        }
+        // `rtt start` fails on every try until the firmware runs, so what it said is shown once, not per try.
+        if (reply.isNotEmpty() && reply != reported) {
+            reported = reply
+            listener.message("rtt start: $reply\n")
         }
         return emptyList()
     }
